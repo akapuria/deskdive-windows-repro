@@ -1,0 +1,245 @@
+name: Hosted Windows final inventory
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  inventory:
+    if: github.repository == 'akapuria/deskdive-windows-repro' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 22
+    permissions:
+      contents: read
+    env:
+      MODE: inventory
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: bd48e6148621445e383ea03929a8a1fd8bc4eb5e
+          persist-credentials: false
+      - name: Read candidate installation
+        shell: pwsh
+        run: ./qualify.ps1
+      - name: Hash installed tool and library roots
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path evidence -Force | Out-Null
+          @'
+          from pathlib import Path
+          import hashlib,json,os
+          vc=Path(os.environ["VCROOT"])
+          sdk=Path(os.environ["KITROOT"])
+          roots={"compiler":vc/"bin/Hostx64/x64","vc-lib":vc/"lib/x64","vc-inc":vc/"include","sdk-bin":sdk/"bin/10.0.26100.0/x64","sdk-inc":sdk/"Include/10.0.26100.0","um":sdk/"Lib/10.0.26100.0/um/x64","ucrt":sdk/"Lib/10.0.26100.0/ucrt/x64"}
+          def sha(p):
+              with p.open("rb") as f:
+                  h=hashlib.sha256()
+                  for b in iter(lambda:f.read(1048576),b""):h.update(b)
+                  return h.hexdigest()
+          allfiles={}
+          for name,path in roots.items():
+              m={p.relative_to(path).as_posix():sha(p) for p in sorted(path.rglob("*")) if p.is_file() and not p.is_symlink()}
+              allfiles[name]=m
+              print("Root",name,len(m),hashlib.sha256(json.dumps(m,sort_keys=True).encode()).hexdigest())
+          for name,files in {"vc-lib":"libcmt.lib libvcruntime.lib vcruntime.lib msvcrt.lib msvcprt.lib oldnames.lib","um":"kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib ws2_32.lib bcrypt.lib ntdll.lib","ucrt":"ucrt.lib libucrt.lib"}.items():
+              print(name,"missing",[f for f in files.split() if f not in {s.lower() for s in allfiles[name]}])
+          Path("evidence/files.json").write_text(json.dumps(allfiles,sort_keys=True))
+          if not all(allfiles.values()):raise ValueError("Missing inventory root")
+          '@ | Set-Content inventory.py -Encoding utf8NoBOM
+          $ErrorActionPreference='Stop'
+          $vswhere="${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs=(& $vswhere -latest -products '*' -version '[17.14,17.15)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json | ConvertFrom-Json)[0]
+          if (!$vs) {throw 'VS 17.14 with required components missing'}
+          $vc=Join-Path $vs.installationPath 'VC\Tools\MSVC\14.44.35207'
+          $kits="${env:ProgramFiles(x86)}\Windows Kits\10"
+          "Candidate45 match=$($vs.installationVersion -eq '17.14.37906.3') complete=$($vs.isComplete) launchable=$($vs.isLaunchable)"
+          $bin="$vc\bin\Hostx64\x64"
+          $sbin="$kits\bin\10.0.26100.0\x64"
+          $targets=@("cl.exe","link.exe","lib.exe","c1.dll","c1xx.dll","c2.dll","mspdbcore.dll","mspdb140.dll","mspdbsrv.exe","mspft140.dll","msobj140.dll","1033\clui.dll","1033\linkui.dll","vcruntime140.dll","msvcp140.dll") | ForEach-Object {Join-Path $bin $_}
+          $targets+=@("$sbin\mt.exe","$sbin\rc.exe","$sbin\rcdll.dll","$env:SystemRoot\System32\ucrtbase.dll","$env:SystemRoot\System32\vcruntime140.dll","$env:SystemRoot\System32\msvcp140.dll",$vswhere)
+          $signatures=foreach($path in $targets) {
+           $name=Split-Path $path -Leaf
+           if (!(Test-Path -LiteralPath $path)) { "missing $name" | Write-Host; continue }
+           $s=Get-AuthenticodeSignature -LiteralPath $path
+           "$name $((Get-Item -LiteralPath $path).VersionInfo.FileVersion) $($s.Status) Microsoft=$($s.SignerCertificate.Subject -match '^CN=Microsoft Corporation,')" | Write-Host
+           [ordered]@{file=$name;hash=(Get-FileHash -LiteralPath $path).Hash;status=[string]$s.Status;publisher=$s.SignerCertificate.Subject;thumbprint=$s.SignerCertificate.Thumbprint}
+          }
+          $signatures | ConvertTo-Json | Set-Content evidence/signatures.json
+          $env:VCROOT=$vc
+          $env:KITROOT=$kits
+          python -IB inventory.py
+          if ($LASTEXITCODE) {throw 'Directory inventory failed'}
+      - name: Check restricted token and network boundaries
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path evidence -Force | Out-Null
+          @'
+          param([string]$Phase,[string]$Address,[int]$Port)
+          $ErrorActionPreference='Stop'
+          $me=[Security.Principal.WindowsIdentity]::GetCurrent()
+          $p=[Security.Principal.WindowsPrincipal]::new($me)
+          $groups=whoami.exe /groups /fo csv /nh | Out-String
+          function Test-ConnectionOnly([string]$IP,[int]$Service) {
+           $socket=[Net.Sockets.TcpClient]::new()
+           try {
+             $wait=$socket.ConnectAsync($IP,$Service)
+             if(!$wait.Wait(5500)){return 'timeout'}
+             if($socket.Connected){return 'connected'}
+             return 'not-connected'
+           } catch {
+             $exception=$_.Exception.GetBaseException()
+             if($exception -is [Net.Sockets.SocketException]){return [string]$exception.SocketErrorCode}
+             return $exception.GetType().Name
+           } finally {$socket.Dispose()}
+          }
+          $reading=[ordered]@{
+           phase=$Phase
+           matchingUser=($me.Name.Split('\')[-1] -eq 'InventoryOnly')
+           administrator=$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+           adminGroup=($groups -match 'S-1-5-32-544\D')
+           medium=($groups -match 'S-1-16-8192\D')
+           high=($groups -match 'S-1-16-(12288|16384)\D')
+           jobVariablesPresent=[bool](@(Get-ChildItem Env: | Where-Object Name -Match '^(GITHUB_|ACTIONS_|RUNNER_)').Count)
+           tcp443=Test-ConnectionOnly $Address 443
+           loopback=Test-ConnectionOnly '127.0.0.1' $Port
+          }
+          if ($Phase -eq 'blocked') {
+           $reading.dnsCached=[bool](Get-DnsClientCache -ErrorAction SilentlyContinue | Where-Object Entry -eq 'www.github.com')
+           try {$reading.nameResolution=[bool]([Net.Dns]::GetHostAddresses('www.github.com').Count)}catch{$reading.nameResolution=$false}
+           $reading.descendant=(& "$env:SystemRoot\System32\curl.exe" --noproxy '*' --connect-timeout 4 --max-time 6 --silent --head --output NUL --write-out '%{http_code}' --resolve "github.com:443:$Address" 'https://github.com/')
+           $reading.curlExit=$LASTEXITCODE
+          }
+          $reading|ConvertTo-Json -Compress|Set-Content "C:\InventoryLab\results\$Phase.json" -Encoding ASCII
+          '@ | Set-Content child.ps1 -Encoding utf8NoBOM
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'){throw 'Hosted Windows only'}
+          $lab='C:\InventoryLab'
+          $name='InventoryOnly'
+          $rule='EphemeralInventoryDeny'
+          New-Item -Path $lab -ItemType Directory|Out-Null
+          New-Item -Path "$lab\results" -ItemType Directory|Out-Null
+          Copy-Item child.ps1 "$lab\child.ps1"
+          $address=([Net.Dns]::GetHostAddresses('github.com') | Where-Object AddressFamily -eq InterNetwork | Select-Object -First 1).IPAddressToString
+          if(!$address){throw 'No control address'}
+          $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+          $listener.Start()
+          $port=$listener.LocalEndpoint.Port
+          $password=ConvertTo-SecureString ('A9!b'+[guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $user=New-LocalUser -Name $name -Password $password -AccountExpires (Get-Date).AddHours(1)
+          $sid=$user.SID.Value
+          $cred=[pscredential]::new("$env:COMPUTERNAME\$name",$password)
+          function Measure-Phase([string]$label) {
+           $argsList=@('-NoLogo','-NoProfile','-NonInteractive','-File',"$lab\child.ps1",$label,$address,"$port")
+           $exe="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+           $proc=Start-Process -FilePath $exe -Credential $cred -UseNewEnvironment -LoadUserProfile -WorkingDirectory $lab -ArgumentList $argsList -PassThru -WindowStyle Hidden
+           if (!$proc.WaitForExit(60000)) {throw 'Process timed out'}
+           if (!(Test-Path "$lab\results\$label.json")) {throw "No synthetic result. Exit $($proc.ExitCode)"}
+           $raw=Get-Content -Raw "$lab\results\$label.json"
+           Write-Host $raw
+           $raw | Set-Content "evidence/$label.json"
+           return ($raw | ConvertFrom-Json)
+          }
+          try {
+           $ug=Get-LocalGroup -SID 'S-1-5-32-545'
+           if(!((Get-LocalGroupMember -Group $ug).SID.Value -contains $sid)){Add-LocalGroupMember -Group $ug -Member $user}
+           & icacls.exe $lab /grant "*${sid}:(OI)(CI)RX" | Out-Null
+           if($LASTEXITCODE){throw 'read ACL'}
+           & icacls.exe "$lab\results" /grant "*${sid}:(OI)(CI)M" | Out-Null
+           if($LASTEXITCODE){throw 'write ACL'}
+           Get-NetFirewallProfile | Select-Object Name,Enabled | Format-Table | Out-Host
+           $before=Measure-Phase 'control'
+           if(!$before.matchingUser -or $before.administrator -or $before.adminGroup -or !$before.medium -or $before.high){throw 'Token not restricted'}
+           New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Outbound -Profile Any -Action Block -LocalUser "D:(A;;CC;;;$sid)" -Enabled True | Out-Null
+           $active=Get-NetFirewallRule -Name $rule -PolicyStore ActiveStore
+           Write-Host "Active outbound rule $($active.Action) enabled=$($active.Enabled)"
+           $after=Measure-Phase 'blocked'
+           $live=[Net.Sockets.TcpClient]::new()
+           try {$ok=$live.ConnectAsync($address,443).Wait(5500) -and $live.Connected; Write-Host "External endpoint still reachable from controller=$ok"} finally {$live.Dispose()}
+           if(!$ok -or $before.tcp443 -ne 'connected' -or $before.loopback -ne 'connected'){throw 'Inconclusive controls'}
+           if(!$after.matchingUser -or $after.administrator -or $after.adminGroup -or !$after.medium -or $after.high){throw 'Token mismatch'}
+           if($after.tcp443 -eq 'connected' -or $after.loopback -eq 'connected' -or $after.nameResolution -or $after.curlExit -eq 0 -or $after.jobVariablesPresent){throw 'Strict isolation not established'}
+          } finally {
+           $listener.Stop()
+           Disable-LocalUser -Name $name
+           Remove-LocalUser -Name $name
+          }
+      - name: Inventory frozen Windows dependency graph
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path evidence -Force | Out-Null
+          @'
+          import hashlib,os,subprocess,json,sys,runpy,time,urllib.error,shutil
+          from pathlib import Path
+          pin={"bin/cargo.exe": "2f6ad610878d6bfcb3440ec9164f4260a009527446dde776917dd5d15ce01786", "bin/rustc.exe": "f541bdcfb8aa8d620aaefd9d61ef2766261e8aac163f63e210935093d72f92d2", "bin/rustc_driver-d24bea50b893912f.dll": "97c2be0f85681dbd58492ef46f67ea80c9eb8cea6bbef34f94cf707d6f63e4e5", "bin/rustdoc.exe": "0fb6a255d82fd86361b2aece1dba95bf23368a1ae75431e868cbca592a6cf5b1", "lib/rustlib/x86_64-pc-windows-msvc/lib/liballoc-7ab2e46ca103edec.rlib": "e686b2b3e2e18b945d2c0a5c13c4c72108d0b3cc303a84dfa74f9d63b7e8fed1", "lib/rustlib/x86_64-pc-windows-msvc/lib/liballoc-7ab2e46ca103edec.rmeta": "fb591bfd1b05618ba5429abc7eccc3f42814d5b1a3c4bbaa4fd48586ef6f6133", "lib/rustlib/x86_64-pc-windows-msvc/lib/libcfg_if-cd0d04a79a53cc2b.rlib": "c960d5db808a8a934e0fc66ea00b9d57c0e9cf8da92dad29eeb4e96856ecf733", "lib/rustlib/x86_64-pc-windows-msvc/lib/libcfg_if-cd0d04a79a53cc2b.rmeta": "7e8d664ff695d4b176d23ea66eda736c8afb59b303fddf0f1f5a6d810d44256c", "lib/rustlib/x86_64-pc-windows-msvc/lib/libcompiler_builtins-381506dbab81a555.rlib": "1a583c3e960f8d3e164ceb47c4471d8661cc89c992d8dc4f9647c326eee06fe0", "lib/rustlib/x86_64-pc-windows-msvc/lib/libcompiler_builtins-381506dbab81a555.rmeta": "95e8d5b6afc6ac3c00f42b680f03d1352dc835dba7bf69c3e4c1a70ca7217528", "lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-3136d82448fb29c6.rlib": "af9785251ded335cd8d8857fcb98c6046afdcf22fc65249bfadcf7aec8fc2d28", "lib/rustlib/x86_64-pc-windows-msvc/lib/libcore-3136d82448fb29c6.rmeta": "f174411a3c2a29fe89b7ea37b1f7f5eecda93d40060f1f51bafc595211bf22aa", "lib/rustlib/x86_64-pc-windows-msvc/lib/libgetopts-5f6624647c75fd9b.rlib": "707147eba69d651ab212796dbc98376a8469aeddae74b35a0ef62342630eebef", "lib/rustlib/x86_64-pc-windows-msvc/lib/libgetopts-5f6624647c75fd9b.rmeta": "71ab2af84c6636a7c8238b2e14113b6705872bccdbabcaa48321b32d117ad8a0", "lib/rustlib/x86_64-pc-windows-msvc/lib/libhashbrown-b8406130c2160f67.rlib": "1c6db9e4b2ad18b426eb8799d67303d4d5dcad3d452d9efbbbe1687747dfd207", "lib/rustlib/x86_64-pc-windows-msvc/lib/libhashbrown-b8406130c2160f67.rmeta": "6a01f7bebc347275e0d042cc35fcb2e0316399444e5394148d5a4180bbb40428", "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_abort-3e417b89cd0c0e10.rlib": "c5ecd8b208f4059b6e13bea64f66e75509fe756f3fd270eeea7a1e67d99dd281", "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_abort-3e417b89cd0c0e10.rmeta": "ff0087a1601ff2ddbba42f5861d478dbc53572e9f4fb3d633fa7f7d2ff224508", "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_unwind-0bf9f79c90e7780a.rlib": "1569dc24b23ae80b3b2646d9d2ce1c17972fb483955c4f74b9f30e3c7f508d09", "lib/rustlib/x86_64-pc-windows-msvc/lib/libpanic_unwind-0bf9f79c90e7780a.rmeta": "0c9af285f875986a3496c919d5e27bf7213eefc851f41f7aeea9725e24a213d8", "lib/rustlib/x86_64-pc-windows-msvc/lib/libproc_macro-db278845aad84e21.rlib": "58ada6b56b8e0bc44290d32c73db5deced0bfcdb81e8ec1135609bbb7713dcdf", "lib/rustlib/x86_64-pc-windows-msvc/lib/libproc_macro-db278845aad84e21.rmeta": "46b11f77ffaff821965a776427afae5020df3cc12aded98a776ff9ba8c51dcab", "lib/rustlib/x86_64-pc-windows-msvc/lib/libprofiler_builtins-75515f350afd1809.rlib": "91268ecadd29a8ca01485a9964523c8310b8ae6fd55df282fe1feb3bfceb66a7", "lib/rustlib/x86_64-pc-windows-msvc/lib/libprofiler_builtins-75515f350afd1809.rmeta": "cd0a288ff5eb42d9c5df74d869541310b0aabb99f7441fa58c17fc34ccb6c941", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_demangle-48c184db9c71a57d.rlib": "485278a68c86e85a7a4e6badb2ab422d3b5ac664dff0514550b65e738225356f", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_demangle-48c184db9c71a57d.rmeta": "6f48a13514d9585003f7d545ee949b3db1f6f2ac2cb0998bbdde1e6c75645931", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_literal_escaper-3b568db79fea44ed.rlib": "0a12dcea093ca35eda7e3bda9b6e76524d7af74698f8e2f21edefc001b23afd2", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_literal_escaper-3b568db79fea44ed.rmeta": "74b61d3126daf0ad50904228b5f66ef6fe30b423f505e640548d35dbda3ba517", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_alloc-570171abd5df5115.rlib": "aeea0ed0d93cace2984a4df9bcaf0c25e1db9c0bdaf79831e9afc3c9191f7067", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_alloc-570171abd5df5115.rmeta": "20d6108d99eb5abac568d4cd1c84169a9846a3cef7edf1f86d32a2843374e31f", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_core-85477d5cf8b57ec2.rlib": "594e03b66dbb2833c54d79b5f59afacee1b51ae88ffc9bf86b5f22564c5ac3a3", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_core-85477d5cf8b57ec2.rmeta": "77c49cba701b1f4f66f31c09c3433525bf0fbcfe254d35e3638eeb55db6d35f6", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_std-69e49b00bafc6af7.rlib": "5f8d14ceef21da23ac6b7c0268177ece214f119afdde2e501e890dc378a37b37", "lib/rustlib/x86_64-pc-windows-msvc/lib/librustc_std_workspace_std-69e49b00bafc6af7.rmeta": "2c9efb631996f2069851f4caece105c0dab5fcf89e73517194d3bb474fb7e5f9", "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-1f187c4060916d30.rlib": "508ce284672c8c3836f5376f0c6957abefe0c3fe454503dde1c7daae2d2253e5", "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd-1f187c4060916d30.rmeta": "31ffda41cb00717c495033babfe04e7a93352aee435785cff958e6d92a21b92b", "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd_detect-30a60d79c3b7c2a8.rlib": "a6c31c4ac2f928275ff206956a8ad1f65fa326b2efab8e56095fc17ad403f99d", "lib/rustlib/x86_64-pc-windows-msvc/lib/libstd_detect-30a60d79c3b7c2a8.rmeta": "84920846b572a8e55446d2c2b7fe2708c2850d56b826c8827ec3baf950276103", "lib/rustlib/x86_64-pc-windows-msvc/lib/libsysroot-ec343ed64b0749b6.rlib": "af2610efa1460e9c156f9d8eae31bab6266427968661cc86aaca4122bfddd9da", "lib/rustlib/x86_64-pc-windows-msvc/lib/libsysroot-ec343ed64b0749b6.rmeta": "447d5841cf22eeea636b3f5bedd1cb358aef8ed03aab25a07524b1a83eefc55a", "lib/rustlib/x86_64-pc-windows-msvc/lib/libtest-d7fff7d4a908c11e.rlib": "c6aa52d293f1b4df216f6b95d278edcc9e952d0f313eef1d425f715751d267d4", "lib/rustlib/x86_64-pc-windows-msvc/lib/libtest-d7fff7d4a908c11e.rmeta": "ae1cc2dbe1a60b564344d37806753d03c70ef09a935594a6f7a0530aefd2ca8f", "lib/rustlib/x86_64-pc-windows-msvc/lib/libunwind-ee6b209093277b28.rlib": "4e022e0ddd4db71058763c7aedbab41465a681e5a985da4d709a906d882f85a8", "lib/rustlib/x86_64-pc-windows-msvc/lib/libunwind-ee6b209093277b28.rmeta": "45abd04d9fec6598a2db05f0c30046ff3c1132203c7208734b3d2f578c388bb2", "lib/rustlib/x86_64-pc-windows-msvc/lib/libwindows_link-e393be928faac59e.rlib": "4f39b1c09383cf484f1a31a7f5ee1a36ef26780cb54b16c0d0278a989722a6ca", "lib/rustlib/x86_64-pc-windows-msvc/lib/libwindows_link-e393be928faac59e.rmeta": "9a5594690e9bf6e40377f96606fc6701e025fdc251093918bad8f8cec5054314", "lib/rustlib/x86_64-pc-windows-msvc/lib/std-1f187c4060916d30.dll": "11116b956da1dde7773c7cf581a82936d5dd406edfef1c70ae600a4c05f21a64", "lib/rustlib/x86_64-pc-windows-msvc/lib/std-1f187c4060916d30.dll.lib": "a185bc0d072eb16c4e5790e83bf0b7c348a480f40d3f55fcc35b942238cf0a21"}
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+          base=Path.home()/".rustup/toolchains"
+          target="x86_64-pc-windows-msvc"
+          root=next((base/(v+"-"+target) for v in ("1.100.1","stable") if (base/(v+"-"+target)/"bin/rustc.exe").exists()),None)
+          if not root:raise RuntimeError("No Rust toolchain")
+          e=Path("evidence").absolute()
+          observed={f:sha(root/f) for f in pin}
+          diff=[f for f in pin if pin[f]!=observed[f]]
+          print("Rust hashes",len(pin),"mismatches",diff,flush=True)
+          (e/"rust.json").write_text(json.dumps(observed))
+          if diff:raise ValueError("Rust file mismatch")
+          prep=runpy.run_path("prepare.py")
+          fetch=prep["fetch"]
+          def retry(url):
+              for i in range(3):
+                  try:return fetch(url)
+                  except (OSError,urllib.error.URLError):
+                      if i==2:raise
+                      time.sleep(2)
+          prep["vendor"].__globals__["fetch"]=retry
+          dst=prep["ROOT"]
+          src=dst/"source"
+          dst.mkdir()
+          commit=prep["COMMIT"]
+          expected=json.loads(Path("source.json").read_bytes())
+          if expected["Cargo.lock"]!=prep["LOCK"] or len(expected)!=175:raise ValueError("source")
+          prep["unpack"](retry("https://codeload.github.com/lymvista/DeskDive/tar.gz/"+commit),"DeskDive-"+commit,src,expected)
+          lock=(src/"Cargo.lock").read_bytes()
+          packages=[p for p in prep["tomllib"].loads(lock.decode())["package"] if "source" in p]
+          if len(packages)!=335:raise ValueError("lock")
+          with prep["concurrent"].futures.ThreadPoolExecutor(4) as pool:verified=list(pool.map(prep["vendor"],packages))
+          print("Verified packages",len(verified),flush=True)
+          (src/".cargo").mkdir(exist_ok=True)
+          with (src/".cargo/config.toml").open("x") as f:
+              f.write('[source.crates-io]\nreplace-with="vendored"\n[source.vendored]\ndirectory="../vendor"\n[net]\noffline=true\n')
+          env={k:v for k,v in os.environ.items() if k.upper() in ("SYSTEMROOT","WINDIR","SYSTEMDRIVE","TEMP","TMP","USERPROFILE","COMSPEC","PATHEXT")}
+          env.update(CARGO_HOME=str(dst/"cargo"),CARGO_NET_OFFLINE="true",RUSTC=str(root/"bin/rustc.exe"),PATH=str(root/"bin")+";"+os.environ["SystemRoot"]+"\\System32")
+          def query(*args):
+              return subprocess.check_output([str(root/"bin/cargo.exe"),*args],cwd=src,env=env,timeout=150).decode()
+          print(query("-V"))
+          md=json.loads(query("metadata","--frozen","--format-version","1","--filter-platform",target))
+          tree=query("tree","--frozen","--target",target,"--edges","normal,build","--prefix","none","--format","{p}")
+          (e/"tree.txt").write_text(tree)
+          active={tuple(s.split()[:2]) for s in tree.splitlines() if s.strip()}
+          rows=[]
+          for p in md["packages"]:
+              if (p["name"],"v"+p["version"]) not in active:continue
+              hooks=[{"kind":t["kind"],"hash":sha(Path(t["src_path"]))} for t in p["targets"] if set(t["kind"]) & {"custom-build","proc-macro"}]
+              folder=Path(p["manifest_path"]).parent
+              native={f.relative_to(folder).as_posix():sha(f) for f in folder.rglob("*") if f.suffix.lower() in (".obj",".o",".lib",".a",".dll",".exe") and f.is_file()}
+              rows.append(dict(name=p["name"],version=p["version"],hooks=hooks,links=p["links"],native=native))
+          print("Resolved",len(active),"mapped",len(rows))
+          for k in ["custom-build","proc-macro"]:
+              names=[r["name"]+"@"+r["version"] for r in rows if any(k in t["kind"] for t in r["hooks"])]
+              print(k,len(names),",".join(names))
+          print("Native inputs",[(r["name"],r["links"],len(r["native"])) for r in rows if r["links"] or r["native"]])
+          (e/"graph.json").write_text(json.dumps(rows,sort_keys=True))
+          if not rows or len(rows)!=len(active) or lock!=(src/"Cargo.lock").read_bytes() or (src/"target").exists():raise ValueError("graph coverage or mutation")
+          '@ | Set-Content graph.py -Encoding utf8NoBOM
+          python -IB graph.py
+          if ($LASTEXITCODE) {throw 'Dependency inventory failed'}
+      - name: Record inventory only
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hosted-inventory
+          path: |
+            evidence/*.json
+            evidence/tree.txt
+          if-no-files-found: error
+          retention-days: 1
