@@ -1,0 +1,132 @@
+name: Public Windows reproducibility
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [inventory, build]
+        default: inventory
+        required: true
+        description: Inventory only unless builder admission has been reviewed
+permissions: {}
+concurrency:
+  group: windows-repro
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    permissions:
+      contents: read
+    timeout-minutes: 50
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: ${{ fromJSON(inputs.mode == 'build' && '["A","B"]' || '["probe"]') }}
+    env:
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Check toolchain and admission
+        shell: pwsh
+        run: ./qualify.ps1
+      - name: Fetch pinned sources and verify every crate
+        if: inputs.mode == 'build'
+        shell: pwsh
+        run: python -IB prepare.py
+      - name: Build in a fresh directory with Cargo offline
+        if: inputs.mode == 'build'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "$PWD\evidence"
+          $dev = "$env:VSROOT\Common7\Tools\VsDevCmd.bat"
+          $vars = cmd.exe /d /c "`"`"$dev`" -no_logo -arch=x64 -host_arch=x64 -vcvars_ver=14.44 -winsdk=10.0.26100.0 >nul && set`""
+          if ($LASTEXITCODE) { throw 'VS environment failed' }
+          foreach ($line in $vars) {
+            $k,$v = $line -split '=',2
+            if ($k -in 'PATH','LIB','LIBPATH','INCLUDE','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir','UniversalCRTSdkDir','UCRTVersion') { Set-Item "env:$k" $v }
+          }
+          $env:PATH = "$env:RUSTBIN;$env:PATH"
+          $env:CARGO_HOME = 'C:\dd\cargo'
+          $env:CARGO_TARGET_DIR = 'C:\dd\target'
+          $env:CARGO_NET_OFFLINE = 'true'
+          $env:CARGO_INCREMENTAL = '0'
+          $env:RUSTC = "$env:RUSTBIN\rustc.exe"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "$env:VSROOT\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\link.exe"
+          $inv = Get-Content "$out\toolchain.json" -Raw | ConvertFrom-Json
+          foreach ($name in 'rustc.exe','cargo.exe','cl.exe','lib.exe','link.exe','rc.exe','mt.exe') {
+            if ((Get-FileHash (Get-Command $name -CommandType Application | Select-Object -First 1).Source).Hash -ne $inv.files.$name.sha256) {throw "Unexpected tool $name"}
+          }
+          if ($env:WindowsSDKVersion.TrimEnd('\') -ne '10.0.26100.0') {throw 'Wrong SDK'}
+          Set-Location C:\dd\source
+          $target = 'x86_64-pc-windows-msvc'
+          rustc -vV > "$out\rust.txt"
+          if ($LASTEXITCODE -or !(Select-String -Path "$out\rust.txt" -Pattern '^release: 1\.100\.1$')) {throw 'rustc mismatch'}
+          cargo -Vv > "$out\cargo.txt"
+          if ($LASTEXITCODE -or !(Select-String -Path "$out\cargo.txt" -Pattern '^cargo 1\.100\.1 ')) {throw 'Cargo mismatch'}
+          cargo metadata --frozen --format-version 1 --filter-platform $target > "$out\metadata.json"
+          if ($LASTEXITCODE) {throw 'Frozen resolution failed'}
+          cargo build --release --target $target --frozen --jobs 2 --bin deskdive *> "$out\build.log"
+          if ($LASTEXITCODE) {throw 'Build failed'}
+          Copy-Item "C:\dd\target\$target\release\deskdive.exe" "$out\deskdive.exe"
+          (Get-FileHash "$out\deskdive.exe").Hash.ToLowerInvariant() | Set-Content "$out\sha256.txt"
+      - name: Retain evidence including failed builds
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-${{ matrix.copy }}
+          path: evidence/
+          retention-days: 1
+          if-no-files-found: error
+  verify:
+    needs: windows
+    if: inputs.mode == 'build' && github.run_attempt == 1 && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: evidence-*
+          path: pair
+          digest-mismatch: error
+      - name: Compare raw bytes and inputs without executing either file
+        shell: bash
+        run: |
+          set -euo pipefail
+          for p in pair/evidence-{A,B}; do
+            test -s "$p/deskdive.exe"
+            hash=$(sha256sum "$p/deskdive.exe" | cut -d ' ' -f 1)
+            echo "$p $hash"
+            test "$hash" = "$(tr -d '\r\n' < "$p/sha256.txt")"
+          done
+          for f in inputs.json Cargo.lock toolchain.json rust.txt cargo.txt metadata.json deskdive.exe; do
+            cmp "pair/evidence-A/$f" "pair/evidence-B/$f"
+          done
+          sha256sum pair/evidence-{A,B}/{deskdive.exe,toolchain.json,Cargo.lock,inputs.json,metadata.json,build.log,rust.txt,cargo.txt} > SHA256SUMS
+      - id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            pair/evidence-A/deskdive.exe
+            SHA256SUMS
+          create-storage-record: false
+      - shell: bash
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp -- "$BUNDLE" provenance.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: comparison
+          path: |
+            SHA256SUMS
+            provenance.json
+          retention-days: 1
+          if-no-files-found: error
